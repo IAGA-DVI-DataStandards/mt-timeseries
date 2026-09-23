@@ -7,6 +7,10 @@ Created on Wed Mar 29 14:30:08 2023
 
 import sys
 import unittest
+from unittest import mock
+
+import numpy as np
+import pandas as pd
 
 # =============================================================================
 # Imports
@@ -170,6 +174,65 @@ class TestMakeDtCoordinates(unittest.TestCase):
             # This assertion indicates that the difference is in the first delta.
             assert delta_t1[0] != delta_t2[0]
             assert (delta_t1[1:] == delta_t2[1:]).all()
+
+
+class TestMakeDtCoordinatesWholeSteps(unittest.TestCase):
+    """Whole steps are built in int64: the same index as date_range gives"""
+
+    @staticmethod
+    def date_range_index(start, sample_rate, n_samples):
+        start = MTime(time_stamp=start)
+        end = start + (n_samples - 1) / sample_rate
+        dt = pd.date_range(start=start.iso_no_tz, end=end.iso_no_tz, periods=n_samples)
+        test_sf = max(
+            _count_decimal_sig_figs(str(start)),
+            _count_decimal_sig_figs(1 / sample_rate),
+        )
+        for freq, limit in [("ms", 3), ("us", 6), ("ns", 9)]:
+            if test_sf < limit:
+                return dt.round(freq=freq)
+        return dt
+
+    @staticmethod
+    def linspace_sizes(*args, **kwargs):
+        """Sizes of the np.linspace calls behind make_dt_coordinates"""
+        with mock.patch.object(np, "linspace", wraps=np.linspace) as linspace:
+            dt = make_dt_coordinates(*args, **kwargs)
+        return dt, [call.args[2] for call in linspace.call_args_list]
+
+    def test_same_as_date_range(self):
+        for sample_rate in [1, 8, 10, 100, 128, 256, 1000, 1024, 4000, 4096, 24000]:
+            for n_samples in [2, 3, 101, 36001]:
+                for start in [
+                    "2020-01-01T00:00:00",
+                    "2023-09-22T13:51:26.001",
+                    "2020-01-01T00:00:00.123456",
+                ]:
+                    with self.subTest(f"{sample_rate} Hz {n_samples} {start}"):
+                        pd.testing.assert_index_equal(
+                            make_dt_coordinates(start, sample_rate, n_samples),
+                            self.date_range_index(start, sample_rate, n_samples),
+                            exact=True,
+                        )
+
+    def test_end_time_off_the_grid(self):
+        start, end = "2020-01-01T00:00:00", "2020-01-01T00:00:00.200400"
+        dt, sizes = self.linspace_sizes(start, 10, 3, end_time=end)
+        with self.subTest("whole step"):
+            self.assertNotIn(3, sizes)
+        with self.subTest("rounded"):
+            pd.testing.assert_index_equal(
+                dt,
+                pd.date_range(start=start, end=end, periods=3).round(freq="ms"),
+                exact=True,
+            )
+
+    def test_whole_step_path(self):
+        """date_range builds the index only when the step is not whole"""
+        for sample_rate, whole in [(1000, True), (1024, False)]:
+            _, sizes = self.linspace_sizes("2023-09-22T13:51:26.001", sample_rate, 1001)
+            with self.subTest(f"{sample_rate} Hz"):
+                self.assertEqual(1001 not in sizes, whole)
 
 
 class TestDecimalSigFigs(unittest.TestCase):
