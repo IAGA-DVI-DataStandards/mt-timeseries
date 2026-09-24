@@ -11,6 +11,7 @@ from unittest import mock
 
 import numpy as np
 import pandas as pd
+import scipy
 
 # =============================================================================
 # Imports
@@ -21,6 +22,7 @@ from mt_timeseries.ts_helpers import (
     _count_decimal_sig_figs,
     get_decimation_sample_rates,
     make_dt_coordinates,
+    most_common_step,
 )
 
 # =============================================================================
@@ -233,6 +235,53 @@ class TestMakeDtCoordinatesWholeSteps(unittest.TestCase):
             _, sizes = self.linspace_sizes("2023-09-22T13:51:26.001", sample_rate, 1001)
             with self.subTest(f"{sample_rate} Hz"):
                 self.assertEqual(1001 not in sizes, whole)
+
+
+class TestMostCommonStep(unittest.TestCase):
+    """Counted steps give what scipy.stats.mode of the steps gives"""
+
+    def test_same_as_scipy_mode(self):
+        rng = np.random.default_rng(0)
+        regular = make_dt_coordinates("2023-09-22T13:51:26.001", 1000, 36001)
+        indexes = {
+            "1000 Hz": regular,
+            "24000 Hz": make_dt_coordinates("2020-01-01T00:00:00", 24000, 36000),
+            "1024 Hz": make_dt_coordinates("2020-01-01T00:00:00", 1024, 5000),
+            "gap": regular.delete(slice(500, 510)),
+            "us unit": pd.date_range("2020-01-01", periods=5000, freq="7us", unit="us"),
+            "irregular": pd.DatetimeIndex(
+                np.cumsum(rng.integers(1, 10**9, 1000)).view("datetime64[ns]")
+            ),
+            "two samples": regular[:2],
+            "blocks tie": pd.DatetimeIndex(
+                np.cumsum(np.r_[0, np.full(70000, 1001), np.full(70000, 1000)]).view(
+                    "datetime64[ns]"
+                )
+            ),
+            "tie": pd.DatetimeIndex(
+                np.cumsum(np.r_[0, np.tile([1001, 1000], 500)]).view("datetime64[ns]")
+            ),
+        }
+        for label, time_index in indexes.items():
+            with self.subTest(label):
+                expected, counts = scipy.stats.mode(
+                    np.diff(time_index) / np.timedelta64(1, "s")
+                )
+                self.assertEqual(most_common_step(time_index), expected)
+
+    def test_block_boundary(self):
+        """The step between two blocks of 2**16 steps is counted"""
+        steps = np.full(2 * 2**16, 1_000_000, dtype=np.int64)
+        steps[::2] = 1_000_001
+        steps[[0, 2**16 - 1, 2 * 2**16 - 1]] = [1_000_000, 1_000_001, 1_000_001]
+        time_index = pd.DatetimeIndex(np.cumsum(np.r_[0, steps]).view("datetime64[ns]"))
+        expected, counts = scipy.stats.mode(
+            np.diff(time_index) / np.timedelta64(1, "s")
+        )
+        with self.subTest("mode"):
+            self.assertEqual(expected, 0.001000001)
+        with self.subTest("counted"):
+            self.assertEqual(most_common_step(time_index), expected)
 
 
 class TestDecimalSigFigs(unittest.TestCase):
