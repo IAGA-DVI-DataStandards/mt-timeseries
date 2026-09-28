@@ -54,6 +54,37 @@ meta_classes = dict(inspect.getmembers(metadata, inspect.isclass))
 _TIME_INDEXES: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
 
 
+def _read_only_index(dt: pd.DatetimeIndex) -> pd.DatetimeIndex:
+    """
+    The same time index on a read-only buffer.
+
+    Channels share the indexes of _TIME_INDEXES, so a time stamp written
+    through one channel (np.asarray(index) or index.asi8, or the values of
+    the time coordinate under pandas 2) would change the other channels and
+    every channel built later from the cache. The buffer and the base array
+    behind it are flagged read-only, so such a write raises ValueError.
+
+    Parameters
+    ----------
+    dt : pandas.DatetimeIndex
+        A new tz-naive time index, held only by the caller.
+
+    Returns
+    -------
+    pandas.DatetimeIndex
+        The same time stamps on the same buffer, now read-only.
+    """
+    values = dt.asi8
+    values.flags.writeable = False
+    base = values
+    while isinstance(base.base, np.ndarray):
+        base = base.base
+    base.flags.writeable = False
+    return pd.DatetimeIndex(
+        values.view(f"datetime64[{dt.unit}]"), name=dt.name, copy=False
+    )
+
+
 def _obspy_import_error_message() -> str:
     return (
         "ObsPy is required for this operation but is not installed. "
@@ -879,7 +910,8 @@ class ChannelTS:
         Time index of n_samples from the start time at the sample rate.
 
         The index of a live ChannelTS with the same start, rate and length is
-        the same index, and is reused rather than built again.
+        the same index, and is reused rather than built again; its buffer is
+        read-only (see _read_only_index).
 
         Parameters
         ----------
@@ -892,9 +924,11 @@ class ChannelTS:
             Time index.
         """
         key = self._time_index_key(n_samples)
-        dt = None if key is None else _TIME_INDEXES.get(key)
+        if key is None:
+            return make_dt_coordinates(self.start, self.sample_rate, n_samples)
+        dt = _TIME_INDEXES.get(key)
         if dt is None:
-            dt = make_dt_coordinates(self.start, self.sample_rate, n_samples)
+            dt = _read_only_index(make_dt_coordinates(self.start, key[1], n_samples))
         return dt
 
     def _check_pd_index(self, ts_arr: pd.DataFrame | pd.Series) -> pd.DatetimeIndex:
