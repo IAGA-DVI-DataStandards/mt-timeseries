@@ -26,7 +26,6 @@ from typing import Any
 import mt_metadata.timeseries as metadata
 import numpy as np
 import pandas as pd
-import scipy
 import xarray as xr
 from loguru import logger
 from mt_metadata.common.list_dict import ListDict
@@ -42,7 +41,11 @@ except ImportError:
 
 from . import fdsn_tools
 from .ts_filters import RemoveInstrumentResponse
-from .ts_helpers import get_decimation_sample_rates, make_dt_coordinates
+from .ts_helpers import (
+    get_decimation_sample_rates,
+    make_dt_coordinates,
+    most_common_step,
+)
 
 # =============================================================================
 # make a dictionary of available metadata classes
@@ -1318,11 +1321,11 @@ class ChannelTS:
 
         """
         if self.is_high_frequency():
-            dt_array = np.diff(self.data_array.coords.indexes["time"])
-            best_dt, counts = scipy.stats.mode(dt_array)
-
-            # Calculate total seconds of the best dt and calculate sample rate
-            best_dt_seconds = float(best_dt) / 1e9
+            # not scipy.stats.mode of the timedelta64 steps, which raises
+            # TypeError with scipy >= 1.17
+            best_dt_seconds = float(
+                most_common_step(self.data_array.coords.indexes["time"])
+            )
             sr = 1 / best_dt_seconds
         else:
             t_diff = (
