@@ -283,6 +283,30 @@ class TestMostCommonStep(unittest.TestCase):
         with self.subTest("counted"):
             self.assertEqual(most_common_step(time_index), expected)
 
+    def test_jittered_index(self):
+        """Steps jittered by +/-5 us go through scipy.stats.mode, regular ones not"""
+        regular = make_dt_coordinates("2023-09-22T13:51:26.001", 1000, 70001)
+        jitter = np.random.default_rng(0).integers(-5000, 5001, regular.size)
+        indexes = {
+            "regular": (regular, False),
+            "jittered": (
+                pd.DatetimeIndex(
+                    (regular.as_unit("ns").asi8 + jitter).view("datetime64[ns]")
+                ),
+                True,
+            ),
+        }
+        for label, (time_index, sorted_steps) in indexes.items():
+            expected, counts = scipy.stats.mode(
+                np.diff(time_index) / np.timedelta64(1, "s")
+            )
+            with mock.patch.object(scipy.stats, "mode", wraps=scipy.stats.mode) as mode:
+                step = most_common_step(time_index)
+            with self.subTest(f"{label} step"):
+                self.assertEqual(step, expected)
+            with self.subTest(f"{label} scipy.stats.mode"):
+                self.assertEqual(mode.called, sorted_steps)
+
 
 class TestDecimalSigFigs(unittest.TestCase):
     def test_sig_figs(self):
