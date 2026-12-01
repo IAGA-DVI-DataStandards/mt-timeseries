@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mt-timeseries"
-version = "0.0.3"
+version = "0.0.4"
 description = "RunTS and ChannelTS containers and utilities for magnetotelluric time series"
 authors = [
     {name = "Jared Peacock", email = "jpeacock@usgs.gov"},
@@ -114,7 +114,7 @@ use_parentheses = true
 ensure_newline_before_comments = true
 
 [tool.bumpversion]
-current_version = "0.0.3"
+current_version = "0.0.4"
 commit = true
 tag = true
 
