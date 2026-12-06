@@ -897,6 +897,30 @@ class TestRunTSPerformance:
         assert copied_run is not multi_channel_run_ts
 
 
+class TestRunTSStationChannelsRecorded:
+    """The station lists the run's channels, not the placeholder channel"""
+
+    @pytest.mark.parametrize(
+        "components", [["hx", "hy", "hz"], ["ex", "ey", "hx", "hy"]]
+    )
+    def test_channels_recorded(self, components):
+        """Test that channels_recorded lists the run's channels."""
+        channels = [
+            ChannelTS(
+                "electric" if comp.startswith("e") else "magnetic",
+                data=np.zeros(16),
+                channel_metadata={"component": comp, "sample_rate": 1.0},
+            )
+            for comp in components
+        ]
+        run = RunTS(
+            channels,
+            station_metadata=metadata.Station(id="ASP"),
+            run_metadata=metadata.Run(id="sr1_0001"),
+        )
+        assert run.station_metadata.channels_recorded == components
+
+
 # =============================================================================
 # Integration Tests
 # =============================================================================

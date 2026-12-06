@@ -23,7 +23,6 @@ from __future__ import annotations
 import inspect
 
 import numpy as np
-import scipy
 import xarray as xr
 from loguru import logger
 from matplotlib import pyplot as plt
@@ -39,7 +38,11 @@ except ImportError:
     Stream = None
 
 from .channel_ts import ChannelTS
-from .ts_helpers import get_decimation_sample_rates, make_dt_coordinates
+from .ts_helpers import (
+    get_decimation_sample_rates,
+    make_dt_coordinates,
+    most_common_step,
+)
 
 # =============================================================================
 # make a dictionary of available metadata classes
@@ -1106,6 +1109,9 @@ class RunTS:
         if self.run_metadata.id not in self.station_metadata.runs.keys():
             self.station_metadata.runs[0].update(self.run_metadata)
         self.station_metadata.update_time_period()
+        # drop the placeholder channel the station_metadata setter may have
+        # listed for a run without channels
+        self.station_metadata.update_channels_recorded()
         self.survey_metadata.update_time_period()
 
     def set_dataset(
@@ -1353,15 +1359,12 @@ class RunTS:
 
         Notes
         -----
-        Uses scipy.stats.mode to find the most common time difference.
+        Uses the most common time difference (see most_common_step).
 
         """
 
         try:
-            dt_array = np.diff(self.dataset.coords["time"].to_index()) / np.timedelta64(
-                1, "s"
-            )
-            best_dt, counts = scipy.stats.mode(dt_array)
+            best_dt = most_common_step(self.dataset.coords["time"].to_index())
             return round(
                 1.0 / np.float64(best_dt),
                 0,

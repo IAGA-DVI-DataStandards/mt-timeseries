@@ -20,12 +20,12 @@ from __future__ import annotations
 # Imports
 # ==============================================================================
 import inspect
+import weakref
 from typing import Any
 
 import mt_metadata.timeseries as metadata
 import numpy as np
 import pandas as pd
-import scipy
 import xarray as xr
 from loguru import logger
 from mt_metadata.common.list_dict import ListDict
@@ -41,12 +41,51 @@ except ImportError:
 
 from . import fdsn_tools
 from .ts_filters import RemoveInstrumentResponse
-from .ts_helpers import get_decimation_sample_rates, make_dt_coordinates
+from .ts_helpers import (
+    get_decimation_sample_rates,
+    make_dt_coordinates,
+    most_common_step,
+)
 
 # =============================================================================
 # make a dictionary of available metadata classes
 # =============================================================================
 meta_classes = dict(inspect.getmembers(metadata, inspect.isclass))
+
+# time indexes of live ChannelTS objects by (start, sample rate, n_samples),
+# so that channels of one run built one after another share one index
+_TIME_INDEXES: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
+
+
+def _read_only_index(dt: pd.DatetimeIndex) -> pd.DatetimeIndex:
+    """
+    The same time index on a read-only buffer.
+
+    Channels share the indexes of _TIME_INDEXES, so a time stamp written
+    through one channel (np.asarray(index) or index.asi8, or the values of
+    the time coordinate under pandas 2) would change the other channels and
+    every channel built later from the cache. The buffer and the base array
+    behind it are flagged read-only, so such a write raises ValueError.
+
+    Parameters
+    ----------
+    dt : pandas.DatetimeIndex
+        A new tz-naive time index, held only by the caller.
+
+    Returns
+    -------
+    pandas.DatetimeIndex
+        The same time stamps on the same buffer, now read-only.
+    """
+    values = dt.asi8
+    values.flags.writeable = False
+    base = values
+    while isinstance(base.base, np.ndarray):
+        base = base.base
+    base.flags.writeable = False
+    return pd.DatetimeIndex(
+        values.view(f"datetime64[{dt.unit}]"), name=dt.name, copy=False
+    )
 
 
 def _obspy_import_error_message() -> str:
@@ -859,6 +898,42 @@ class ChannelTS:
             else:
                 raise ValueError("Channel 'component' cannot be None")
 
+    def _time_index_key(self, n_samples: int) -> tuple | None:
+        """
+        (start, sample rate, n_samples) of the time index make_dt_coordinates
+        builds for n_samples, None when the channel has no sample rate.
+        """
+        sample_rate = self.sample_rate
+        if sample_rate in [0.0, None]:
+            return None
+        return (self.start.isoformat(), sample_rate, n_samples)
+
+    def _make_time_index(self, n_samples: int) -> pd.DatetimeIndex:
+        """
+        Time index of n_samples from the start time at the sample rate.
+
+        The index of a live ChannelTS with the same start, rate and length is
+        the same index, and is reused rather than built again; its buffer is
+        read-only (see _read_only_index).
+
+        Parameters
+        ----------
+        n_samples : int
+            Number of samples.
+
+        Returns
+        -------
+        pandas.DatetimeIndex
+            Time index.
+        """
+        key = self._time_index_key(n_samples)
+        if key is None:
+            return make_dt_coordinates(self.start, self.sample_rate, n_samples)
+        dt = _TIME_INDEXES.get(key)
+        if dt is None:
+            dt = _read_only_index(make_dt_coordinates(self.start, key[1], n_samples))
+        return dt
+
     def _check_pd_index(self, ts_arr: pd.DataFrame | pd.Series) -> pd.DatetimeIndex:
         """
         Check and return the time index from a pandas DataFrame or Series.
@@ -999,10 +1074,14 @@ class ChannelTS:
                     msg = f"Input array must be 1-D array not {ts_arr.shape}"
                     self.logger.error(msg)
                     raise ValueError(msg)
-            dt = make_dt_coordinates(self.start, self.sample_rate, ts_arr.size)
-            self.data_array = xr.DataArray(
-                ts_arr, coords=[("time", dt)], name=self.component
-            )
+            key = self._time_index_key(ts_arr.size)
+            dt = self._make_time_index(ts_arr.size)
+            # through a Dataset: xr.DataArray(coords=...) copies the index
+            name = self.component
+            dataset = xr.Dataset({name: ("time", ts_arr)}, coords={"time": dt})
+            self.data_array = dataset[name]
+            if key is not None:
+                _TIME_INDEXES[key] = self.data_array.indexes["time"]
             self._update_xarray_metadata()
         elif isinstance(ts_arr, pd.core.frame.DataFrame):
             ts_arr, dt = self._validate_dataframe_input(ts_arr)
@@ -1242,11 +1321,11 @@ class ChannelTS:
 
         """
         if self.is_high_frequency():
-            dt_array = np.diff(self.data_array.coords.indexes["time"])
-            best_dt, counts = scipy.stats.mode(dt_array)
-
-            # Calculate total seconds of the best dt and calculate sample rate
-            best_dt_seconds = float(best_dt) / 1e9
+            # not scipy.stats.mode of the timedelta64 steps, which raises
+            # TypeError with scipy >= 1.17
+            best_dt_seconds = float(
+                most_common_step(self.data_array.coords.indexes["time"])
+            )
             sr = 1 / best_dt_seconds
         else:
             t_diff = (

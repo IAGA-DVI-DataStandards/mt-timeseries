@@ -19,6 +19,7 @@ from __future__ import annotations
 # =============================================================================
 import numpy as np
 import pandas as pd
+import scipy
 from loguru import logger
 from mt_metadata.common.mttime import MTime
 
@@ -240,11 +241,17 @@ def make_dt_coordinates(
             end_time = MTime(time_stamp=end_time)
     # dt_freq = "{0:.0f}N".format(1.0e9 / (sample_rate))
 
-    dt_index = pd.date_range(
-        start=start_time.iso_no_tz,
-        end=end_time.iso_no_tz,
-        periods=int(round(n_samples)),
+    whole_step = _whole_step_index(
+        start_time.iso_no_tz, end_time.iso_no_tz, int(round(n_samples))
     )
+    if whole_step is not None:
+        dt_index, first_ns, step_ns = whole_step
+    else:
+        dt_index = pd.date_range(
+            start=start_time.iso_no_tz,
+            end=end_time.iso_no_tz,
+            periods=int(round(n_samples)),
+        )
 
     ## need to enforce some rounding errors otherwise an expected time step
     ## will have a rounding error, messes things up when reindexing.
@@ -255,11 +262,108 @@ def make_dt_coordinates(
     else:
         test_sf = sr_sig_figs
     if test_sf < 3:
-        dt_index = dt_index.round(freq="ms")
+        freq = "ms"
     elif test_sf >= 3 and test_sf < 6:
-        dt_index = dt_index.round(freq="us")
+        freq = "us"
     elif test_sf >= 6 and test_sf < 9:
-        dt_index = dt_index.round(freq="ns")
+        freq = "ns"
     else:
-        pass
+        freq = None
+    if freq is not None:
+        freq_ns = {"ms": 1_000_000, "us": 1_000, "ns": 1}[freq]
+        # an index of whole steps on that grid would round to itself
+        if whole_step is None or first_ns % freq_ns or step_ns % freq_ns:
+            dt_index = dt_index.round(freq=freq)
     return dt_index
+
+
+def _whole_step_index(
+    start: str, end: str, periods: int
+) -> tuple[pd.DatetimeIndex, int, int] | None:
+    """
+    pd.date_range(start, end, periods=periods) when it steps by a whole
+    number of its unit, built without date_range's float intermediates.
+
+    date_range puts sample k at start + floor(k * step), with step =
+    (end - start) / (periods - 1) in float64 (numpy.linspace), counted in
+    the unit of the index: ns under pandas 2, and under pandas 3 the finer
+    of the units it reads from start and end. When step is a whole number
+    of that unit and end - start is under 2**53 of it, k * step is exact
+    and the sample is start + k * step, computed here in int64.
+
+    Parameters
+    ----------
+    start, end : str
+        First and last time stamps, as date_range takes them.
+    periods : int
+        Number of samples.
+
+    Returns
+    -------
+    tuple[pandas.DatetimeIndex, int, int] | None
+        The index, its first time stamp and its step in ns, or None when the
+        step is not a whole number of the unit.
+    """
+    if periods < 2:
+        return None
+    # date_range takes the unit from start and end, whatever the periods
+    ends = pd.date_range(start=start, end=end, periods=2)
+    first, last = ends.asi8
+    span = last - first
+    if not (0 < span < 2**53) or span % (periods - 1):
+        return None
+    step = span // (periods - 1)
+    values = np.arange(first, first + periods * step, step, dtype=np.int64)
+    dt_index = pd.DatetimeIndex(values.view(f"datetime64[{ends.unit}]"), copy=False)
+    unit_ns = {"s": 1_000_000_000, "ms": 1_000_000, "us": 1_000, "ns": 1}[ends.unit]
+    return dt_index, int(first) * unit_ns, int(step) * unit_ns
+
+
+def most_common_step(time_index: pd.DatetimeIndex) -> float:
+    """
+    Most common step of a time index in seconds, the smallest of equally
+    common ones, as scipy.stats.mode of its steps gives it.
+
+    The steps of a regular index differ by a few units of the index at most,
+    so they are counted, a block of 2**16 at a time (np.bincount when a block
+    holds more than one value), instead of sorted. An index with a block whose
+    steps spread over 2**16 units or more, or take more than 2**10 values
+    (a jittered index, where counting the values one by one is slower than
+    sorting them), goes through scipy.stats.mode.
+
+    Parameters
+    ----------
+    time_index : pandas.DatetimeIndex
+        Time index.
+
+    Returns
+    -------
+    float
+        Most common step in seconds.
+    """
+    if (
+        isinstance(time_index, pd.DatetimeIndex)
+        and time_index.size > 1
+        and not time_index.hasnans
+    ):
+        values = time_index.asi8
+        counts = {}
+        for first in range(0, values.size - 1, 2**16):
+            steps = np.diff(values[first : first + 2**16 + 1])
+            low, high = steps.min(), steps.max()
+            if high - low >= 2**16:
+                break
+            if low == high:
+                counts[low] = counts.get(low, 0) + steps.size
+                continue
+            block = np.bincount(steps - low)
+            found = np.flatnonzero(block)
+            if found.size > 2**10:
+                break
+            for k in found:
+                counts[low + k] = counts.get(low + k, 0) + block[k]
+        else:
+            step = min(counts, key=lambda value: (-counts[value], value))
+            return np.timedelta64(step, time_index.unit) / np.timedelta64(1, "s")
+    best_dt, counts = scipy.stats.mode(np.diff(time_index) / np.timedelta64(1, "s"))
+    return best_dt
